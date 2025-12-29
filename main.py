@@ -44,10 +44,21 @@ llm_client = OllamaClient(
 )
 init_chat_db()
 try:
-    from src.database import ensure_order_columns, ensure_product_columns
+    from src.database import (
+        ensure_order_columns,
+        ensure_product_columns,
+        ensure_user_constraints,
+        cleanup_user_columns,
+        init_db,
+    )
 
+    if os.getenv("DB_AUTO_INIT", "1") == "1":
+        init_db()
     ensure_order_columns()
     ensure_product_columns()
+    ensure_user_constraints()
+    if os.getenv("DB_CLEANUP_USER_COLUMNS", "0") == "1":
+        cleanup_user_columns(drop_columns=True)
 except Exception as exc:
     print(f"Warning: unable to ensure order schema: {exc}")
 
@@ -55,6 +66,36 @@ except Exception as exc:
 class ChatbotInput(BaseModel):
     message: str
     session_id: Optional[str] = "default"
+    user_role: Optional[Literal["client", "gerant"]] = None
+    user_name: Optional[str] = None
+    user_email: Optional[str] = None
+
+
+class RegisterInput(BaseModel):
+    fullName: str
+    company: str
+    email: str
+    password: str
+
+
+class LoginInput(BaseModel):
+    email: str
+    password: str
+
+
+class AuthUserOutput(BaseModel):
+    id: int
+    email: str
+    fullName: str
+    company: str
+    role: Literal["client", "gerant"]
+    sessionId: str
+
+
+class UpdateProfileInput(BaseModel):
+    userId: int
+    fullName: str
+    company: str
 
 
 class ChatbotLLMDetails(BaseModel):
@@ -63,11 +104,30 @@ class ChatbotLLMDetails(BaseModel):
     quantity: Optional[int] = None
     new_client_name: Optional[str] = None
     order_date: Optional[str] = None
+    price: Optional[float] = None
+    threshold: Optional[int] = None
+    client_address: Optional[str] = None
+    client_phone: Optional[str] = None
+    client_email: Optional[str] = None
+    truck_plate: Optional[str] = None
+    truck_type: Optional[str] = None
+    truck_client: Optional[str] = None
 
 
 class ChatbotLLMOutput(BaseModel):
     response: str
-    intent: Literal["order", "register", "chat"]
+    intent: Literal[
+        "order",
+        "register",
+        "chat",
+        "product_add",
+        "product_update",
+        "product_delete",
+        "client_add",
+        "truck_add",
+        "diagnostic_late_trucks",
+        "order_history",
+    ]
     details: ChatbotLLMDetails
 
 
@@ -126,7 +186,7 @@ def _handle_abusive_message(message: str) -> Optional[str]:
     return None
 
 
-def _handle_greeting_message(message: str) -> Optional[str]:
+def _handle_greeting_message(message: str, user_name: Optional[str] = None) -> Optional[str]:
     lowered = message.lower().strip()
     greetings = ["bonjour", "salut", "hello", "hi", "hey", "slt", "bonsoir"]
     thanks = ["merci", "thanks", "thx"]
@@ -147,10 +207,34 @@ def _handle_greeting_message(message: str) -> Optional[str]:
     if any(word in lowered for word in domain_keywords):
         return None
     if any(word in lowered for word in thanks):
-        return "Avec plaisir. Avez-vous une autre demande?"
+        name = (user_name or "").strip()
+        if name:
+            return f"Avec plaisir, {name}. Souhaitez-vous passer une commande, consulter le stock ou suivre une livraison?"
+        return "Avec plaisir. Souhaitez-vous passer une commande, consulter le stock ou suivre une livraison?"
     if any(word in lowered for word in greetings):
-        return "Bonjour. Comment puis-je vous aider?"
+        name = (user_name or "").strip()
+        if name:
+            return (
+                f"Bonjour {name}. Je suis SmartWarehouse AI, votre assistant logistique. "
+                "Je peux créer une commande, vérifier le stock, ou donner le statut d'une commande."
+            )
+        return (
+            "Bonjour. Je suis SmartWarehouse AI, votre assistant logistique. "
+            "Je peux créer une commande, vérifier le stock, ou donner le statut d'une commande."
+        )
     return None
+
+
+def _parse_user_id_from_session(session_id: str) -> Optional[int]:
+    if not session_id:
+        return None
+    match = re.match(r"^user:(\d+)$", session_id.strip())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
 
 
 def _handle_product_list_query(message: str, products: list) -> Optional[str]:
@@ -253,6 +337,12 @@ def _handle_stock_query(message: str, products: list) -> Optional[str]:
 
 
 def _extract_date_from_message(message: str) -> Optional[str]:
+    lowered = message.lower()
+    if "aujourd'hui" in lowered or "today" in lowered:
+        return datetime.date.today().isoformat()
+    if "demain" in lowered or "tomorrow" in lowered:
+        return (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+
     patterns = [
         r"\b(\d{4})[/-](\d{1,2})[/-](\d{1,2})\b",
         r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b",
@@ -271,6 +361,116 @@ def _extract_date_from_message(message: str) -> Optional[str]:
         except ValueError:
             continue
     return None
+
+
+def _strip_date_patterns(message: str) -> str:
+    return re.sub(r"\b\d{1,4}[/-]\d{1,2}[/-]\d{1,4}\b", " ", message)
+
+
+def _extract_quantity_from_message(message: str) -> Optional[int]:
+    cleaned = _strip_date_patterns(message)
+    match = re.search(r"\b(\d+)\b", cleaned)
+    if match:
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
+
+    word_map = {
+        "un": 1,
+        "une": 1,
+        "deux": 2,
+        "trois": 3,
+        "quatre": 4,
+        "cinq": 5,
+        "six": 6,
+        "sept": 7,
+        "huit": 8,
+        "neuf": 9,
+        "dix": 10,
+    }
+    lowered = message.lower()
+    for word, value in word_map.items():
+        if re.search(rf"\b{word}\b", lowered):
+            return value
+    return None
+
+
+def _extract_price_from_message(message: str) -> Optional[float]:
+    lowered = message.lower()
+    match = re.search(r"(?:prix|price)\s*[:=]?\s*([0-9]+(?:[.,][0-9]+)?)", lowered)
+    if not match:
+        match = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*(?:eur|euro|€|dt|dinar)", lowered)
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", "."))
+    except ValueError:
+        return None
+
+
+def _extract_threshold_from_message(message: str) -> Optional[int]:
+    match = re.search(r"(?:seuil|threshold)\s*[:=]?\s*(\d+)", message.lower())
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def _number_in_message(value: Optional[float], message: str) -> bool:
+    if value is None:
+        return False
+    candidates = [item.replace(",", ".") for item in re.findall(r"\d+(?:[.,]\d+)?", message)]
+    if isinstance(value, float) and not value.is_integer():
+        value_str = f"{value:.2f}".rstrip("0").rstrip(".")
+    else:
+        value_str = str(int(value))
+    return value_str in candidates
+
+
+def _extract_plate_from_message(message: str) -> Optional[str]:
+    upper = message.upper()
+    match = re.search(r"(?:PLAQUE|PLATE)\s*[:#]?\s*([A-Z0-9\- ]{4,20})", upper)
+    if match:
+        candidate = match.group(1).strip()
+        cleaned = re.sub(r"[^A-Z0-9]", "", candidate)
+        if len(cleaned) >= 4 and re.search(r"\d", cleaned):
+            return candidate
+    match = re.search(r"\b[A-Z0-9]{2,4}[-\s]?[A-Z0-9]{2,5}[-\s]?[A-Z0-9]{1,4}\b", upper)
+    if match:
+        candidate = match.group(0).strip()
+        cleaned = re.sub(r"[^A-Z0-9]", "", candidate)
+        if len(cleaned) >= 4 and re.search(r"\d", cleaned):
+            return candidate
+    return None
+
+
+def _format_action_message(text: str, action: Optional[dict]) -> str:
+    if not action:
+        return text
+    return text.rstrip() + "\n" + json.dumps(action, ensure_ascii=True)
+
+
+def _build_action_response(
+    status: str,
+    response: str,
+    action: Optional[dict] = None,
+    missing_fields: Optional[list[str]] = None,
+    suggestions: Optional[dict] = None,
+    debug: Optional[dict] = None,
+) -> dict:
+    payload = {"status": status, "message": _format_action_message(response, action)}
+    if action is not None:
+        payload["action"] = action
+    if missing_fields:
+        payload["missing_fields"] = missing_fields
+    if suggestions:
+        payload["suggestions"] = suggestions
+    if debug:
+        payload["debug"] = debug
+    return payload
 
 
 def _handle_process_query(message: str, rag_engine) -> Optional[str]:
@@ -588,6 +788,27 @@ async def process_entrance(file: UploadFile = File(...)):
                 update_order_status(active_order["idCommande"], "en cours")
 
         facts = {"truck": truck, "active_order": active_order, "recent_orders": recent_orders}
+        plate_status = "unknown" if not truck else "known"
+        assistant_message = None
+        if not truck:
+            assistant_message = "Plaque inconnue. Voulez-vous l'enregistrer ?"
+        else:
+            order_labels = []
+            for order in recent_orders:
+                if not order.get("idCommande"):
+                    continue
+                label = order.get("produit_nom") or "Produit"
+                order_labels.append(f"{label} (#{order['idCommande']})")
+            if order_labels:
+                assistant_message = (
+                    f"Bienvenue {truck.get('client_nom', 'client')}, vous pouvez retirer les "
+                    f"produits suivants : {', '.join(order_labels)}."
+                )
+            else:
+                assistant_message = (
+                    f"Bienvenue {truck.get('client_nom', 'client')}. "
+                    "Aucune commande active trouvee."
+                )
 
         return {
             "status": "success",
@@ -597,6 +818,8 @@ async def process_entrance(file: UploadFile = File(...)):
             "sources": agent_output.get("sources", []),
             "timestamp": current_time,
             "factual_data": facts,
+            "plate_status": plate_status,
+            "assistant_message": assistant_message,
         }
 
     except Exception as e:
@@ -608,74 +831,334 @@ async def chatbot_order(data: ChatbotInput):
     try:
         user_message = data.message
         session_id = data.session_id or "default"
+        user_role = data.user_role
+        user_name = (data.user_name or "").strip() or None
+        user_email = (data.user_email or "").strip() or None
+
+        user_id = _parse_user_id_from_session(session_id)
+        current_client = None
 
         from src.database import (
             create_new_client,
             create_new_order,
+            create_new_order_by_client_id,
+            create_client_profile,
+            create_product,
+            create_truck,
+            delete_product,
             get_order_by_id,
+            get_client_by_user_id,
+            get_truck_by_plate,
             list_clients,
             list_orders_by_client,
+            list_orders_by_client_id,
+            list_late_trucks,
             list_products,
+            update_product,
         )
+
+        if user_id:
+            try:
+                current_client = get_client_by_user_id(user_id)
+            except Exception:
+                current_client = None
+
+        if current_client:
+            user_role = "client"
+            # Prefer canonical name from DB.
+            user_name = (current_client.get("nom") or user_name or "").strip() or None
 
         available_clients = list_clients()
         available_products = list_products()
         product_names = [p["name"] for p in available_products]
+        suggestions_hint = {}
+        if product_names:
+            suggestions_hint["products"] = product_names[:5]
+        if available_clients:
+            suggestions_hint["clients"] = available_clients[:5]
 
         abuse_reply = _handle_abusive_message(user_message)
         if abuse_reply:
+            payload = _build_action_response(
+                "chat",
+                abuse_reply,
+                action={"type": "CHAT"},
+                suggestions=suggestions_hint,
+                debug={"intent": "chat", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", abuse_reply)
-            return {"status": "chat", "message": abuse_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         list_reply = _handle_product_list_query(user_message, available_products)
         if list_reply:
+            payload = _build_action_response(
+                "chat",
+                list_reply,
+                action={"type": "INFO_PRODUCTS"},
+                suggestions=suggestions_hint,
+                debug={"intent": "product_list", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", list_reply)
-            return {"status": "chat", "message": list_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         threshold_reply = _handle_threshold_query(user_message, available_products)
         if threshold_reply:
+            payload = _build_action_response(
+                "chat",
+                threshold_reply,
+                action={"type": "INFO_STOCK_THRESHOLD"},
+                suggestions=suggestions_hint,
+                debug={"intent": "stock_threshold", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", threshold_reply)
-            return {"status": "chat", "message": threshold_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         stock_reply = _handle_stock_query(user_message, available_products)
         if stock_reply:
+            payload = _build_action_response(
+                "chat",
+                stock_reply,
+                action={"type": "INFO_STOCK"},
+                suggestions=suggestions_hint,
+                debug={"intent": "stock_query", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", stock_reply)
-            return {"status": "chat", "message": stock_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         process_reply = _handle_process_query(user_message, agent.rag)
         if process_reply:
+            payload = _build_action_response(
+                "chat",
+                process_reply,
+                action={"type": "INFO_PROCESS"},
+                suggestions=suggestions_hint,
+                debug={"intent": "process", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", process_reply)
-            return {"status": "chat", "message": process_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         order_reply = _handle_order_query(
             user_message, available_clients, get_order_by_id, list_orders_by_client
         )
         if order_reply:
+            payload = _build_action_response(
+                "chat",
+                order_reply,
+                action={"type": "ORDER_STATUS"},
+                suggestions=suggestions_hint,
+                debug={"intent": "order_status", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", order_reply)
-            return {"status": "chat", "message": order_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        lowered = user_message.lower()
+        if any(
+            keyword in lowered
+            for keyword in ["historique", "mes commandes", "dernieres commandes", "order history"]
+        ):
+            target_client = None
+            orders = []
+            if current_client and current_client.get("idClient"):
+                target_client = current_client.get("nom")
+                orders = list_orders_by_client_id(int(current_client["idClient"]), limit=5)
+            else:
+                target_client = _find_match_in_message(user_message, available_clients) or user_name
+                if target_client:
+                    orders = list_orders_by_client(target_client, limit=5)
+            if not target_client:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser le client pour consulter l'historique.",
+                    action={"type": "CLARIFY", "missing_fields": ["client"]},
+                    missing_fields=["client"],
+                    suggestions=suggestions_hint,
+                    debug={"intent": "order_history", "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+            if not orders:
+                response_text = f"Aucune commande trouvee pour {target_client}."
+            else:
+                lines = []
+                for order in orders:
+                    if not order.get("idCommande"):
+                        continue
+                    lines.append(
+                        f"#{order['idCommande']} - {order.get('produit_nom') or 'Produit'} "
+                        f"(statut: {order.get('commande_statut') or 'n/a'})"
+                    )
+                response_text = "Historique pour {}: {}".format(target_client, "; ".join(lines))
+            action_payload = {
+                "type": "ORDER_HISTORY",
+                "client": target_client,
+                "orders": orders,
+            }
+            payload = _build_action_response(
+                "success",
+                response_text,
+                action=action_payload,
+                suggestions=suggestions_hint,
+                debug={"intent": "order_history", "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         hours_reply = _handle_operating_hours_query(user_message, agent.rag)
         if hours_reply:
+            payload = _build_action_response(
+                "chat",
+                hours_reply,
+                action={"type": "INFO_HOURS"},
+                suggestions=suggestions_hint,
+                debug={"intent": "hours", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", hours_reply)
-            return {"status": "chat", "message": hours_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
-        greeting_reply = _handle_greeting_message(user_message)
+        greeting_reply = _handle_greeting_message(user_message, user_name=user_name)
         if greeting_reply:
+            payload = _build_action_response(
+                "chat",
+                greeting_reply,
+                action={"type": "CHAT_GREETING"},
+                suggestions=suggestions_hint,
+                debug={"intent": "greeting", "role": user_role},
+            )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", greeting_reply)
-            return {"status": "chat", "message": greeting_reply}
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if "camion" in lowered and "retard" in lowered:
+            if user_role != "gerant":
+                payload = _build_action_response(
+                    "refuse",
+                    "Action reservee au gerant.",
+                    action={"type": "REFUSE", "intent": "diagnostic_late_trucks"},
+                    debug={"intent": "diagnostic_late_trucks", "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            late_trucks = list_late_trucks(limit=5, days_overdue=0)
+            if not late_trucks:
+                response_text = "Aucun camion en retard detecte aujourd'hui."
+            else:
+                lines = []
+                for item in late_trucks:
+                    plate = item.get("plaque") or "inconnu"
+                    client = item.get("client_nom") or "client"
+                    order_id = item.get("idCommande") or "n/a"
+                    status = item.get("commande_statut") or "n/a"
+                    lines.append(f"- {plate} ({client}) commande #{order_id} [{status}]")
+                response_text = "Camions en retard:\n" + "\n".join(lines)
+
+            rag_hits = []
+            try:
+                rag_hits = agent.rag.query_with_sources(
+                    "procedure camion en retard livraison depot", n_results=2
+                )
+            except Exception:
+                rag_hits = []
+
+            if rag_hits:
+                snippet = rag_hits[0].get("text", "").strip()
+                steps = _extract_steps_from_text(snippet)
+                if steps:
+                    response_text += "\nProcedure: " + "; ".join(steps[:3])
+                sources = _format_sources_brief(rag_hits)
+                if sources:
+                    response_text += f"\nSources: {sources}"
+
+            action_payload = {
+                "type": "DIAGNOSTIC_LATE_TRUCKS",
+                "items": late_trucks,
+            }
+            payload = _build_action_response(
+                "success",
+                response_text,
+                action=action_payload,
+                debug={"intent": "diagnostic_late_trucks", "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        plate_hint = _extract_plate_from_message(user_message)
+        if plate_hint:
+            truck = get_truck_by_plate(plate_hint)
+            if not truck:
+                response_text = "Plaque inconnue. Voulez-vous l'enregistrer ?"
+                action_payload = {"type": "PLATE_UNKNOWN", "plate": plate_hint}
+                payload = _build_action_response(
+                    "clarify",
+                    response_text,
+                    action=action_payload,
+                    suggestions=suggestions_hint,
+                    debug={"intent": "plate_lookup", "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            recent_orders = []
+            if truck.get("idClient"):
+                recent_orders = list_orders_by_client_id(int(truck["idClient"]), limit=3)
+            order_labels = []
+            for order in recent_orders:
+                if not order.get("idCommande"):
+                    continue
+                label = order.get("produit_nom") or "Produit"
+                order_labels.append(f"{label} (#{order['idCommande']})")
+            if order_labels:
+                response_text = (
+                    f"Bienvenue {truck.get('client_nom', 'client')}, vous pouvez retirer les "
+                    f"produits suivants : {', '.join(order_labels)}."
+                )
+            else:
+                response_text = f"Bienvenue {truck.get('client_nom', 'client')}. Aucune commande active trouvee."
+            action_payload = {
+                "type": "PLATE_WELCOME",
+                "plate": plate_hint,
+                "client": truck.get("client_nom"),
+                "orders": recent_orders,
+            }
+            payload = _build_action_response(
+                "success",
+                response_text,
+                action=action_payload,
+                debug={"intent": "plate_lookup", "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         context_summary = (
             "Available Clients: " + ", ".join(available_clients) + "\n"
             "Available Products: " + ", ".join(product_names)
         )
+
+        if user_role or user_name or user_email:
+            context_summary += "\nCurrent User: " + ", ".join(
+                [
+                    part
+                    for part in [
+                        f"role={user_role}" if user_role else None,
+                        f"name={user_name}" if user_name else None,
+                        f"email={user_email}" if user_email else None,
+                    ]
+                    if part
+                ]
+            )
 
         history_rows = get_recent_messages(session_id, limit=6)
         history_text = "\n".join([f"{role}: {text}" for role, text in history_rows])
@@ -683,26 +1166,39 @@ async def chatbot_order(data: ChatbotInput):
         receptionist_prompt = (
             "You are the SmartWarehouse Assistant.\n"
             "Return ONLY a JSON object and nothing else.\n"
-            "Do not invent numbers. Use quantities only if present in the user message.\n"
+            "Do not invent numbers. If a field is not in the user message, set it to null.\n"
             "Use order_date ONLY if the user provided a date (format YYYY-MM-DD).\n"
             "Role policy:\n"
-            "- If the user is a driver, keep answers limited to simple ops (pickup, order, status).\n"
-            "- If the user is a manager, you can suggest priorities or inspections.\n"
-            "- If role is unclear and needed, ask a short clarification.\n"
-            "Response style:\n"
-            "- French, concise (1-2 sentences).\n"
-            "- If an action is needed, you MAY include a JSON block inside response.\n"
-            "- If info is missing, ask the user to clarify.\n"
+            "- If role=client: focus on order or chat intents.\n"
+            "- If role=gerant: you may use all intents.\n"
+            "- If role is missing and needed, set intent to chat and explain in response.\n"
+            "Intent list:\n"
+            "- order, order_history, client_add, product_add, product_update, product_delete, truck_add, diagnostic_late_trucks, chat.\n"
+            "Response style: French, concise (1-2 sentences).\n"
             f"Context:\n{context_summary}\n\n"
             f"Recent History:\n{history_text}\n\n"
             f"User Message: \"{user_message}\"\n\n"
             "Output format:\n"
             "{\n"
             "  \"response\": \"Your reply\",\n"
-            "  \"intent\": \"order\" | \"register\" | \"chat\",\n"
-            "  \"details\": {\"client\": \"name\", \"product\": \"name\", "
-            "\"quantity\": int, \"new_client_name\": \"name\", "
-            "\"order_date\": \"YYYY-MM-DD\"}\n"
+            "  \"intent\": \"order\" | \"order_history\" | \"client_add\" | \"product_add\" | "
+            "\"product_update\" | \"product_delete\" | \"truck_add\" | "
+            "\"diagnostic_late_trucks\" | \"chat\",\n"
+            "  \"details\": {\n"
+            "    \"client\": \"name\",\n"
+            "    \"product\": \"name\",\n"
+            "    \"quantity\": int,\n"
+            "    \"order_date\": \"YYYY-MM-DD\",\n"
+            "    \"price\": float,\n"
+            "    \"threshold\": int,\n"
+            "    \"new_client_name\": \"name\",\n"
+            "    \"client_address\": \"address\",\n"
+            "    \"client_phone\": \"phone\",\n"
+            "    \"client_email\": \"email\",\n"
+            "    \"truck_plate\": \"plate\",\n"
+            "    \"truck_type\": \"type\",\n"
+            "    \"truck_client\": \"client\"\n"
+            "  }\n"
             "}\n"
         )
 
@@ -713,10 +1209,14 @@ async def chatbot_order(data: ChatbotInput):
         res_text = response.get("message", {}).get("content", "")
 
         schema_hint = (
-            "{\"response\": str, \"intent\": \"order|register|chat\", "
+            "{\"response\": str, \"intent\": \"order|order_history|client_add|product_add|"
+            "product_update|product_delete|truck_add|diagnostic_late_trucks|chat\", "
             "\"details\": {\"client\": str|null, \"product\": str|null, "
-            "\"quantity\": int|null, \"new_client_name\": str|null, "
-            "\"order_date\": str|null}}"
+            "\"quantity\": int|null, \"order_date\": str|null, \"price\": float|null, "
+            "\"threshold\": int|null, \"new_client_name\": str|null, "
+            "\"client_address\": str|null, \"client_phone\": str|null, "
+            "\"client_email\": str|null, \"truck_plate\": str|null, "
+            "\"truck_type\": str|null, \"truck_client\": str|null}}"
         )
 
         decision: Optional[ChatbotLLMOutput] = None
@@ -737,104 +1237,530 @@ async def chatbot_order(data: ChatbotInput):
 
         details = decision.details
         raw_product = details.product
-        details.client = _normalize_value(details.client, available_clients)
-        details.product = _normalize_value(details.product, product_names)
+        raw_client = details.client
+        resolved_client = _normalize_value(details.client, available_clients)
+        resolved_product = _normalize_value(details.product, product_names)
+        details.client = resolved_client or raw_client
+        details.product = resolved_product or raw_product
+
+        # If the user is authenticated as a client, allow implicit client selection.
+        if not details.client and current_client and current_client.get("nom"):
+            details.client = current_client.get("nom")
+        if not details.client and user_name and user_role != "gerant":
+            details.client = user_name
+
         if not details.client:
             details.client = _find_match_in_message(user_message, available_clients)
+        if not details.product and resolved_product:
+            details.product = resolved_product
         if not details.product:
             details.product = _find_match_in_message(user_message, product_names)
 
-        unknown_product = False
-        if raw_product and raw_product.lower() in user_message.lower() and not details.product:
-            unknown_product = True
-
+        quantity_from_message = _extract_quantity_from_message(user_message)
+        if quantity_from_message is not None:
+            details.quantity = quantity_from_message
         if details.quantity is not None and details.quantity <= 0:
             details.quantity = None
-
-        digits_in_message = re.findall(r"\d+", user_message)
-        if not digits_in_message:
-            details.quantity = None
-        elif details.quantity is not None and str(details.quantity) not in digits_in_message:
+        if details.quantity is not None and not _number_in_message(details.quantity, user_message):
             details.quantity = None
 
-        details.order_date = _extract_date_from_message(user_message)
+        if details.price is None:
+            details.price = _extract_price_from_message(user_message)
+        if details.price is not None and not _number_in_message(details.price, user_message):
+            details.price = None
+
+        if details.threshold is None:
+            details.threshold = _extract_threshold_from_message(user_message)
+        if details.threshold is not None and str(details.threshold) not in user_message:
+            details.threshold = None
+
+        extracted_date = _extract_date_from_message(user_message)
+        if extracted_date:
+            details.order_date = extracted_date
+        elif details.order_date and details.order_date not in user_message:
+            details.order_date = None
+
+        if not details.truck_plate:
+            details.truck_plate = _extract_plate_from_message(user_message)
+        if not details.truck_client:
+            details.truck_client = details.client or _find_match_in_message(
+                user_message, available_clients
+            )
 
         intent = decision.intent
-        if intent == "register" and not details.new_client_name:
-            decision.intent = "chat"
-            decision.response = "Veuillez preciser: new_client_name."
-            intent = "chat"
+        if intent == "register":
+            intent = "client_add"
 
-        if intent == "order":
-            if unknown_product:
-                decision.intent = "chat"
-                decision.response = "Produit n'existe pas."
-                intent = "chat"
-            if intent == "order":
-                missing = []
-                if not details.client:
-                    missing.append("client")
-                if not details.product:
-                    missing.append("product")
-                if details.quantity is None:
-                    missing.append("quantity")
-                if not details.order_date:
-                    missing.append("date")
-                if missing:
-                    decision.intent = "chat"
-                    decision.response = "Veuillez preciser: " + ", ".join(missing) + "."
-                    intent = "chat"
-
-        if intent == "register" and details.new_client_name:
-            res = create_new_client(details.new_client_name)
-            add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", decision.response)
-            if res:
-                return {"status": "success", "message": f"{decision.response} (Compte cree)"}
-
-        if intent == "order":
-            order_result = create_new_order(
-                details.client,
-                details.product,
-                details.quantity,
-                details.order_date,
+        manager_actions = {
+            "product_add",
+            "product_update",
+            "product_delete",
+            "client_add",
+            "truck_add",
+            "diagnostic_late_trucks",
+        }
+        if not user_role and intent in manager_actions:
+            payload = _build_action_response(
+                "clarify",
+                "Quel est votre role (client/chauffeur ou gerant) ?",
+                action={"type": "CLARIFY", "missing_fields": ["role"]},
+                missing_fields=["role"],
+                debug={"intent": intent, "role": user_role},
             )
             add_message(session_id, "user", user_message)
-            add_message(session_id, "assistant", decision.response)
-            order_id = None
-            if isinstance(order_result, dict):
-                order_id = order_result.get("order_id")
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if user_role != "gerant" and intent in manager_actions:
+            payload = _build_action_response(
+                "refuse",
+                "Desole, vous n'avez pas les droits pour cette action.",
+                action={"type": "REFUSE", "intent": intent},
+                debug={"intent": intent, "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        llm_hint = decision.response.strip() if decision.response else ""
+        llm_suggestions = {"llm": llm_hint} if llm_hint else None
+
+        if intent == "diagnostic_late_trucks":
+            late_trucks = list_late_trucks(limit=5, days_overdue=0)
+            if not late_trucks:
+                response_text = "Aucun camion en retard detecte aujourd'hui."
+            else:
+                lines = []
+                for item in late_trucks:
+                    plate = item.get("plaque") or "inconnu"
+                    client = item.get("client_nom") or "client"
+                    order_id = item.get("idCommande") or "n/a"
+                    status = item.get("commande_statut") or "n/a"
+                    lines.append(f"- {plate} ({client}) commande #{order_id} [{status}]")
+                response_text = "Camions en retard:\n" + "\n".join(lines)
+
+            rag_hits = []
+            try:
+                rag_hits = agent.rag.query_with_sources(
+                    "procedure camion en retard livraison depot", n_results=2
+                )
+            except Exception:
+                rag_hits = []
+
+            if rag_hits:
+                snippet = rag_hits[0].get("text", "").strip()
+                steps = _extract_steps_from_text(snippet)
+                if steps:
+                    response_text += "\nProcedure: " + "; ".join(steps[:3])
+                sources = _format_sources_brief(rag_hits)
+                if sources:
+                    response_text += f"\nSources: {sources}"
+
+            payload = _build_action_response(
+                "success",
+                response_text,
+                action={"type": "DIAGNOSTIC_LATE_TRUCKS", "items": late_trucks},
+                suggestions=llm_suggestions,
+                debug={"intent": intent, "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "order_history":
+            target_client = details.client
+            orders = []
+            if current_client and current_client.get("idClient"):
+                target_client = current_client.get("nom")
+                orders = list_orders_by_client_id(int(current_client["idClient"]), limit=5)
+            elif target_client:
+                orders = list_orders_by_client(target_client, limit=5)
+            if not target_client:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser le client pour consulter l'historique.",
+                    action={"type": "CLARIFY", "missing_fields": ["client"]},
+                    missing_fields=["client"],
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+            if not orders:
+                response_text = f"Aucune commande trouvee pour {target_client}."
+            else:
+                lines = []
+                for order in orders:
+                    if not order.get("idCommande"):
+                        continue
+                    lines.append(
+                        f"#{order['idCommande']} - {order.get('produit_nom') or 'Produit'} "
+                        f"(statut: {order.get('commande_statut') or 'n/a'})"
+                    )
+                response_text = "Historique pour {}: {}".format(target_client, "; ".join(lines))
+            payload = _build_action_response(
+                "success",
+                response_text,
+                action={"type": "ORDER_HISTORY", "client": target_client, "orders": orders},
+                suggestions=llm_suggestions or suggestions_hint,
+                debug={"intent": intent, "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "client_add":
+            client_name = details.new_client_name or details.client
+            missing = []
+            if not client_name:
+                missing.append("client_name")
+            if missing:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser le nom du client.",
+                    action={"type": "CLARIFY", "missing_fields": missing},
+                    missing_fields=missing,
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            res = create_client_profile(
+                name=client_name,
+                address=details.client_address,
+                phone=details.client_phone,
+                email=details.client_email,
+            )
+            if res and not res.get("error"):
+                response_text = f"Client ajoute: {client_name}."
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={"type": "CLIENT_CREATE", "client": client_name, "result": res},
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+            else:
+                response_text = "Erreur lors de l'ajout du client."
+                payload = _build_action_response(
+                    "warning",
+                    response_text,
+                    action={"type": "CLIENT_CREATE_FAILED", "client": client_name, "error": res},
+                    debug={"intent": intent, "role": user_role},
+                )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "truck_add":
+            missing = []
+            if not details.truck_plate:
+                missing.append("plate")
+            if not details.truck_type:
+                missing.append("type")
+            if not details.truck_client:
+                missing.append("client")
+            if missing:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser: " + ", ".join(missing) + ".",
+                    action={"type": "CLARIFY", "missing_fields": missing},
+                    missing_fields=missing,
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            res = create_truck(
+                plate=details.truck_plate,
+                truck_type=details.truck_type,
+                client_name=details.truck_client,
+            )
+            if res and not res.get("error"):
+                response_text = (
+                    f"Camion ajoute ({details.truck_plate}) pour {details.truck_client}."
+                )
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={
+                        "type": "TRUCK_CREATE",
+                        "plate": details.truck_plate,
+                        "client": details.truck_client,
+                        "result": res,
+                    },
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+            else:
+                response_text = "Erreur lors de l'ajout du camion."
+                payload = _build_action_response(
+                    "warning",
+                    response_text,
+                    action={
+                        "type": "TRUCK_CREATE_FAILED",
+                        "plate": details.truck_plate,
+                        "client": details.truck_client,
+                        "error": res,
+                    },
+                    debug={"intent": intent, "role": user_role},
+                )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "product_add":
+            missing = []
+            if not details.product:
+                missing.append("product")
+            if details.quantity is None:
+                missing.append("quantity")
+            if details.price is None:
+                missing.append("price")
+            if missing:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser: " + ", ".join(missing) + ".",
+                    action={"type": "CLARIFY", "missing_fields": missing},
+                    missing_fields=missing,
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            res = create_product(
+                name=details.product,
+                quantity=int(details.quantity),
+                price=float(details.price),
+                threshold=int(details.threshold) if details.threshold is not None else 20,
+            )
+            if res and not res.get("error"):
+                response_text = f"Produit ajoute: {details.product}."
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={"type": "PRODUCT_CREATE", "product": details.product, "result": res},
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+            else:
+                response_text = "Erreur lors de l'ajout du produit."
+                payload = _build_action_response(
+                    "warning",
+                    response_text,
+                    action={
+                        "type": "PRODUCT_CREATE_FAILED",
+                        "product": details.product,
+                        "error": res,
+                    },
+                    debug={"intent": intent, "role": user_role},
+                )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "product_update":
+            missing = []
+            if not details.product:
+                missing.append("product")
+            if details.quantity is None and details.price is None and details.threshold is None:
+                missing.append("fields")
+            if missing:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser: " + ", ".join(missing) + ".",
+                    action={"type": "CLARIFY", "missing_fields": missing},
+                    missing_fields=missing,
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            res = update_product(
+                name=details.product,
+                quantity=details.quantity,
+                price=details.price,
+                threshold=details.threshold,
+            )
+            if res and not res.get("error"):
+                response_text = f"Produit mis a jour: {details.product}."
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={"type": "PRODUCT_UPDATE", "product": details.product, "result": res},
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+            else:
+                response_text = "Erreur lors de la mise a jour du produit."
+                payload = _build_action_response(
+                    "warning",
+                    response_text,
+                    action={
+                        "type": "PRODUCT_UPDATE_FAILED",
+                        "product": details.product,
+                        "error": res,
+                    },
+                    debug={"intent": intent, "role": user_role},
+                )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "product_delete":
+            if not details.product:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser le produit a supprimer.",
+                    action={"type": "CLARIFY", "missing_fields": ["product"]},
+                    missing_fields=["product"],
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            res = delete_product(details.product)
+            if res and not res.get("error"):
+                response_text = f"Produit supprime: {details.product}."
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={"type": "PRODUCT_DELETE", "product": details.product, "result": res},
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+            else:
+                response_text = "Erreur lors de la suppression du produit."
+                payload = _build_action_response(
+                    "warning",
+                    response_text,
+                    action={
+                        "type": "PRODUCT_DELETE_FAILED",
+                        "product": details.product,
+                        "error": res,
+                    },
+                    debug={"intent": intent, "role": user_role},
+                )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
+
+        if intent == "order":
+            resolved_for_order = _normalize_value(raw_product, product_names) if raw_product else None
+            unknown_product = bool(
+                raw_product
+                and raw_product.lower() in user_message.lower()
+                and not resolved_for_order
+            )
+            if unknown_product:
+                payload = _build_action_response(
+                    "warning",
+                    "Produit n'existe pas.",
+                    action={"type": "ORDER_REJECTED", "reason": "product_not_found"},
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            missing = []
+            if not details.client and not current_client:
+                missing.append("client")
+            if not details.product:
+                missing.append("product")
+            if details.quantity is None:
+                missing.append("quantity")
+            if not details.order_date:
+                missing.append("date")
+            if missing:
+                payload = _build_action_response(
+                    "clarify",
+                    "Veuillez preciser: " + ", ".join(missing) + ".",
+                    action={"type": "CLARIFY", "missing_fields": missing},
+                    missing_fields=missing,
+                    suggestions=suggestions_hint,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
+            if current_client and current_client.get("idClient"):
+                order_result = create_new_order_by_client_id(
+                    int(current_client["idClient"]),
+                    details.product,
+                    details.quantity,
+                    details.order_date,
+                )
+            else:
+                order_result = create_new_order(
+                    details.client,
+                    details.product,
+                    details.quantity,
+                    details.order_date,
+                )
+
+            order_id = order_result.get("order_id") if isinstance(order_result, dict) else None
             if order_id:
-                return {
-                    "status": "success",
-                    "message": f"{decision.response} (Commande #{order_id} active)",
-                }
+                response_text = f"Commande creee. Reference #{order_id}."
+                payload = _build_action_response(
+                    "success",
+                    response_text,
+                    action={
+                        "type": "ORDER_CREATE",
+                        "client": details.client,
+                        "product": details.product,
+                        "quantity": details.quantity,
+                        "order_date": details.order_date,
+                        "order_id": order_id,
+                    },
+                    suggestions=llm_suggestions,
+                    debug={"intent": intent, "role": user_role},
+                )
+                add_message(session_id, "user", user_message)
+                add_message(session_id, "assistant", payload["message"])
+                return payload
+
             if isinstance(order_result, dict):
                 error = order_result.get("error")
                 if error == "insufficient_stock":
                     available = order_result.get("available_stock", 0)
-                    return {
-                        "status": "warning",
-                        "message": f"Stock insuffisant. Il reste {available} unites.",
-                    }
-                if error == "invalid_date":
-                    return {
-                        "status": "warning",
-                        "message": "Date invalide. Utilisez le format YYYY-MM-DD.",
-                    }
-                if error == "invalid_quantity":
-                    return {
-                        "status": "warning",
-                        "message": "Quantite invalide. Merci de preciser un nombre positif.",
-                    }
-                if error == "product_not_found":
-                    return {"status": "warning", "message": "Produit n'existe pas."}
-                if error == "client_not_found":
-                    return {"status": "warning", "message": "Client introuvable."}
-            return {
-                "status": "warning",
-                "message": f"{decision.response} (Erreur: Client ou Produit non trouve)",
-            }
+                    response_text = f"Stock insuffisant. Il reste {available} unites."
+                elif error == "invalid_date":
+                    response_text = "Date invalide. Utilisez le format YYYY-MM-DD."
+                elif error == "invalid_quantity":
+                    response_text = "Quantite invalide. Merci de preciser un nombre positif."
+                elif error == "product_not_found":
+                    response_text = "Produit n'existe pas."
+                elif error == "client_not_found":
+                    response_text = "Client introuvable."
+                else:
+                    response_text = "Erreur lors de la creation de la commande."
+            else:
+                response_text = "Erreur lors de la creation de la commande."
+
+            payload = _build_action_response(
+                "warning",
+                response_text,
+                action={"type": "ORDER_REJECTED", "error": order_result},
+                suggestions=suggestions_hint,
+                debug={"intent": intent, "role": user_role},
+            )
+            add_message(session_id, "user", user_message)
+            add_message(session_id, "assistant", payload["message"])
+            return payload
 
         # For general chat, prefer a RAG-grounded answer to avoid hallucinations.
         if intent == "chat":
@@ -842,9 +1768,17 @@ async def chatbot_order(data: ChatbotInput):
             if rag_answer:
                 decision.response = rag_answer
 
+        response_text = decision.response or "Je suis la pour aider. Comment puis-je vous assister?"
+        payload = _build_action_response(
+            "chat",
+            response_text,
+            action={"type": "CHAT"},
+            suggestions=llm_suggestions,
+            debug={"intent": intent, "role": user_role},
+        )
         add_message(session_id, "user", user_message)
-        add_message(session_id, "assistant", decision.response)
-        return {"status": "chat", "message": decision.response}
+        add_message(session_id, "assistant", payload["message"])
+        return payload
 
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -885,6 +1819,78 @@ def health():
             "available_models": ollama_models,
         },
     }
+
+
+@app.post("/auth/register")
+def auth_register(data: RegisterInput):
+    from src.database import create_client_user
+
+    res = create_client_user(
+        email=data.email,
+        password=data.password,
+        full_name=data.fullName,
+        company=data.company,
+    )
+    if not res or res.get("error"):
+        msg = res.get("error") if isinstance(res, dict) else "register_failed"
+        raise HTTPException(status_code=400, detail=msg)
+
+    session_id = f"user:{res['id']}"
+    return AuthUserOutput(
+        id=res["id"],
+        email=res["email"],
+        fullName=res.get("fullName") or "",
+        company=res.get("company") or "",
+        role=res.get("role") or "client",
+        sessionId=session_id,
+    )
+
+
+@app.post("/auth/login")
+def auth_login(data: LoginInput):
+    from src.database import authenticate_user
+
+    user = authenticate_user(email=data.email, password=data.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="invalid_credentials")
+
+    session_id = f"user:{user['id']}"
+    return AuthUserOutput(
+        id=user["id"],
+        email=user["email"],
+        fullName=user.get("fullName") or "",
+        company=user.get("company") or "",
+        role=user.get("role") or "client",
+        sessionId=session_id,
+    )
+
+
+@app.get("/auth/me")
+def auth_me(user_id: int):
+    from src.database import get_user_by_id
+
+    user = get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="not_found")
+    session_id = f"user:{user['id']}"
+    return AuthUserOutput(
+        id=user["id"],
+        email=user["email"],
+        fullName=user.get("fullName") or "",
+        company=user.get("company") or "",
+        role=user.get("role") or "client",
+        sessionId=session_id,
+    )
+
+
+@app.post("/auth/update")
+def auth_update(data: UpdateProfileInput):
+    from src.database import update_user_profile
+
+    ok = update_user_profile(data.userId, data.fullName, data.company)
+    if not ok:
+        raise HTTPException(status_code=400, detail="update_failed")
+    return {"status": "success"}
 
 
 if __name__ == "__main__":
